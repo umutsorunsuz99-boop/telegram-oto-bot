@@ -8,11 +8,11 @@ app.use(express.json());
 const port = process.env.PORT || 10000;
 
 const BOT_SAYISI = 10;
-const TG_API_BASE = "https://" + "api.telegram.org" + "/bot";
+const TG_HOST = "api.telegram.org";
 
 let dbClient = null;
 let ayarCol = null;
-let logKayitlari = ["10'lu Telegram Bot Paneli başlatıldı..."];
+let logKayitlari = ["10'lu Telegram Bot Paneli hazır."];
 
 function bosBotAyar(varsayilanToken = "") {
   return {
@@ -46,22 +46,42 @@ function logEkle(m) {
   if (logKayitlari.length > 25) logKayitlari.pop();
 }
 
-async function tgApi(token, method, body = null) {
-  const url = TG_API_BASE + token + "/" + method;
-  const opts = body
-    ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
-    : { method: "GET" };
-  const res = await fetch(url, opts);
-  const data = await res.json();
-  if (!data.ok) throw new Error(data.description || "Telegram API Hatası");
-  return data.result;
+function tgApi(token, method, body = null) {
+  return new Promise((resolve, reject) => {
+    const postData = body ? JSON.stringify(body) : null;
+    const options = {
+      hostname: TG_HOST,
+      port: 443,
+      path: `/bot${token}/${method}`,
+      method: body ? "POST" : "GET",
+      headers: body ? {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(postData)
+      } : {}
+    };
+
+    const req = https.request(options, (res) => {
+      let raw = "";
+      res.on("data", (chunk) => { raw += chunk; });
+      res.on("end", () => {
+        try {
+          const data = JSON.parse(raw);
+          if (!data.ok) return reject(new Error(data.description || "Telegram Hatası"));
+          resolve(data.result);
+        } catch (e) {
+          reject(new Error("Geçersiz yanıt alındı"));
+        }
+      });
+    });
+
+    req.on("error", (err) => reject(err));
+    if (postData) req.write(postData);
+    req.end();
+  });
 }
 
 async function mongoHazirla() {
-  if (dbClient || !process.env.MONGO_URI) {
-    if (!process.env.MONGO_URI) logEkle("MONGO_URI yok: Ayarlar geçici bellekte tutulacak.");
-    return;
-  }
+  if (dbClient || !process.env.MONGO_URI) return;
   try {
     dbClient = new MongoClient(process.env.MONGO_URI);
     await dbClient.connect();
@@ -73,9 +93,6 @@ async function mongoHazirla() {
       for (let i = 1; i <= BOT_SAYISI; i++) {
         if (kayit.veri[i]) {
           botlar[i] = { ...botlar[i], ...kayit.veri[i], bagli: false };
-          if (process.env[`BOT_TOKEN_${i}`] && !botlar[i].token) {
-            botlar[i].token = process.env[`BOT_TOKEN_${i}`];
-          }
         }
       }
     }
@@ -96,19 +113,19 @@ async function botDogrula(id) {
   const b = botlar[id];
   if (!b || !b.token || !b.token.includes(":")) {
     if (b) { b.bagli = false; b.botAdi = ""; }
-    return false;
+    return { ok: false, hata: "Token formatı hatalı (İçinde : olmalı)" };
   }
   try {
     const me = await tgApi(b.token, "getMe");
     b.bagli = true;
     b.botAdi = `@${me.username}`;
     logEkle(`Bot ${id} (${b.botAdi}) bağlandı.`);
-    return true;
+    return { ok: true };
   } catch (e) {
     b.bagli = false;
     b.botAdi = "";
-    logEkle(`Bot ${id} token hatası: ${e.message}`);
-    return false;
+    logEkle(`Bot ${id} hata: ${e.message}`);
+    return { ok: false, hata: e.message };
   }
 }
 
@@ -212,8 +229,8 @@ setInterval(async () => {
 async function sistemiBaslat() {
   await mongoHazirla();
   for (let id = 1; id <= BOT_SAYISI; id++) {
-    const ok = await botDogrula(id);
-    if (ok) {
+    const sonuc = await botDogrula(id);
+    if (sonuc.ok) {
       if (botlar[id].mesajAktif) mesajDongusunuCalistir(id);
       if (botlar[id].isimAktif) isimDongusunuCalistir(id);
     }
@@ -237,13 +254,10 @@ app.get("/api/durum", (req, res) => {
 app.post("/api/kaydet/:id", async (req, res) => {
   const id = parseInt(req.params.id);
   if (!botlar[id]) return res.status(400).json({ hata: "Geçersiz bot" });
-  const eskiToken = botlar[id].token;
   Object.assign(botlar[id], req.body);
-  if (botlar[id].token !== eskiToken || !botlar[id].bagli) {
-    await botDogrula(id);
-  }
+  const sonuc = await botDogrula(id);
   await ayarlariKaydet();
-  res.json({ ok: true, bagli: botlar[id].bagli, botAdi: botlar[id].botAdi });
+  res.json({ ok: true, bagli: botlar[id].bagli, botAdi: botlar[id].botAdi, hata: sonuc.hata || "" });
 });
 
 app.post("/api/mesaj-baslat/:id", async (req, res) => {
@@ -293,10 +307,8 @@ const htmlSayfa = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="dark">
-  <title>SORUNSUZ TEAM • 10'lu Telegram Bot Paneli</title>
+  <title>SORUNSUZ 10x BOT</title>
   <style>
-    :root { color-scheme: dark; }
     * { box-sizing: border-box; font-family: sans-serif; }
     body { margin: 0; padding: 14px; background: #000000; color: #e5e7eb; }
     .container { max-width: 540px; margin: 0 auto; background: #0a0a0c; border: 1px solid #1f1f24; border-radius: 18px; padding: 16px; }
@@ -314,12 +326,11 @@ const htmlSayfa = `<!DOCTYPE html>
     .col { flex: 1; }
     label { display: block; font-size: 11px; color: #9ca3af; margin-bottom: 4px; }
     input, textarea, select { width: 100%; background: #050507; border: 1px solid #27272a; border-radius: 8px; padding: 10px; color: #f4f4f5; font-size: 13px; }
-    input:focus, textarea:focus, select:focus { outline: none; border-color: #38bdf8; }
     button { border: none; border-radius: 8px; padding: 10px 12px; font-size: 13px; font-weight: bold; cursor: pointer; }
     .btn-blue { background: #38bdf8; color: #000000; flex: 1; }
     .btn-violet { background: #8b5cf6; color: #ffffff; flex: 1; }
     .btn-stop { background: #1f1f24; color: #d4d4d8; }
-    .hint { font-size: 11px; color: #9ca3af; margin-top: 4px; line-height: 1.4; }
+    .hint { font-size: 11px; color: #9ca3af; margin-top: 4px; }
     .console { background: #030304; border: 1px solid #1f1f24; border-radius: 8px; padding: 8px; font-family: monospace; font-size: 11px; color: #38bdf8; max-height: 140px; overflow-y: auto; }
   </style>
 </head>
@@ -336,7 +347,7 @@ const htmlSayfa = `<!DOCTYPE html>
       <div class="title"><span id="seciliBotBaslik">🔑 Bot 1 • @BotFather Token</span><span id="botUserLabel" style="color:#9ca3af;"></span></div>
       <div class="row">
         <input type="text" id="tokenInput" placeholder="7123456789:AAHdqTcvCH1v...">
-        <button class="btn-blue" style="flex:0 0 auto;" onclick="tokenBagla()">Bağla</button>
+        <button id="btnBagla" class="btn-blue" style="flex:0 0 auto;" onclick="tokenBagla()">Bağla</button>
       </div>
       <div class="hint">💡 İpucu: Botu gruba ekledikten sonra gruba <b>/id</b> yazarsanız bot sohbet ID'sini anında verir.</div>
     </div>
@@ -365,7 +376,7 @@ const htmlSayfa = `<!DOCTYPE html>
     </div>
 
     <div class="card">
-      <div class="title"><span>✏️ Otomatik Grup Adı (Yönetici Yetkisi Gerekir)</span><span id="bIsm" class="badge off">DURDURULDU</span></div>
+      <div class="title"><span>✏️ Otomatik Grup Adı</span><span id="bIsm" class="badge off">DURDURULDU</span></div>
       <div class="row">
         <div class="col" style="flex:2;"><label>Grup İsimleri</label><textarea id="isimInput" oninput="anlikKaydet()" rows="2"></textarea></div>
         <div class="col"><label>Süre (Sn)</label><input type="number" id="isimHizInput" oninput="anlikKaydet()" value="30" min="15"></div>
@@ -384,27 +395,29 @@ const htmlSayfa = `<!DOCTYPE html>
   </div>
 
   <script>
-    const BOT_SAYISI = 10;
-    let aktifSekme = 1;
-    let sonData = null;
-    let formYuklendi = false;
-    let timer = null;
+    var BOT_SAYISI = 10;
+    var aktifSekme = 1;
+    var sonData = null;
+    var formYuklendi = false;
+    var timer = null;
 
-    const tabsContainer = document.getElementById("tabsContainer");
-    for (let i = 1; i <= BOT_SAYISI; i++) {
-      const div = document.createElement("div");
-      div.id = "tab" + i;
-      div.className = "tab" + (i === 1 ? " active" : "");
-      div.textContent = "Bot " + i;
-      div.onclick = () => sekmeSec(i);
-      tabsContainer.appendChild(div);
+    var tabsContainer = document.getElementById("tabsContainer");
+    for (var i = 1; i <= BOT_SAYISI; i++) {
+      (function(no) {
+        var div = document.createElement("div");
+        div.id = "tab" + no;
+        div.className = "tab" + (no === 1 ? " active" : "");
+        div.textContent = "Bot " + no;
+        div.onclick = function() { sekmeSec(no); };
+        tabsContainer.appendChild(div);
+      })(i);
     }
 
     function sekmeSec(no) {
       aktifSekme = no;
       formYuklendi = false;
       document.getElementById("seciliBotBaslik").textContent = "🔑 Bot " + no + " • @BotFather Token";
-      for (let i = 1; i <= BOT_SAYISI; i++) {
+      for (var i = 1; i <= BOT_SAYISI; i++) {
         document.getElementById("tab" + i).className = "tab" + (i === no ? " active" : "");
       }
       if (sonData) arayuzuDoldur(sonData);
@@ -426,39 +439,48 @@ const htmlSayfa = `<!DOCTYPE html>
 
     function anlikKaydet() {
       clearTimeout(timer);
-      const secili = aktifSekme;
-      timer = setTimeout(() => {
+      var secili = aktifSekme;
+      timer = setTimeout(function() {
         fetch("/api/kaydet/" + secili, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(formVerisiAl())
-        }).catch(() => {});
+        }).catch(function() {});
       }, 800);
     }
 
-    async function tokenBagla() {
-      const res = await fetch("/api/kaydet/" + aktifSekme, {
+    function tokenBagla() {
+      var btn = document.getElementById("btnBagla");
+      btn.textContent = "Bağlanıyor...";
+      fetch("/api/kaydet/" + aktifSekme, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(formVerisiAl())
+      })
+      .then(function(res) { return res.json(); })
+      .then(function(d) {
+        btn.textContent = "Bağla";
+        if (!d.bagli) alert("Hata: " + (d.hata || "Token geçersiz!"));
+        formYuklendi = false;
+        guncelle();
+      })
+      .catch(function(err) {
+        btn.textContent = "Bağla";
+        alert("Sunucu bağlantı hatası: " + err.message);
       });
-      const d = await res.json();
-      if (!d.bagli) alert("Token geçersiz veya bağlantı kurulamadı!");
-      formYuklendi = false;
-      guncelle();
     }
 
     function arayuzuDoldur(d) {
-      for (let i = 1; i <= BOT_SAYISI; i++) {
-        const tabEl = document.getElementById("tab" + i);
-        const bi = d.botlar[i];
+      for (var i = 1; i <= BOT_SAYISI; i++) {
+        var tabEl = document.getElementById("tab" + i);
+        var bi = d.botlar[i];
         if (tabEl && bi) {
-          const durumIkon = (bi.mesajAktif || bi.isimAktif) ? "🟢 " : (bi.bagli ? "🔵 " : "");
+          var durumIkon = (bi.mesajAktif || bi.isimAktif) ? "🟢 " : (bi.bagli ? "🔵 " : "");
           tabEl.textContent = durumIkon + "Bot " + i;
         }
       }
 
-      const b = d.botlar[aktifSekme];
+      var b = d.botlar[aktifSekme];
       if (!b) return;
 
       if (!formYuklendi) {
@@ -474,16 +496,16 @@ const htmlSayfa = `<!DOCTYPE html>
         document.getElementById("isimHizInput").value = b.isimHiz || 30;
       }
 
-      const bBag = document.getElementById("bBag");
+      var bBag = document.getElementById("bBag");
       bBag.textContent = b.bagli ? "BAĞLI" : "BAĞLI DEĞİL";
       bBag.className = "badge " + (b.bagli ? "on" : "off");
       document.getElementById("botUserLabel").textContent = b.botAdi || "";
 
-      const bMes = document.getElementById("bMes");
+      var bMes = document.getElementById("bMes");
       bMes.textContent = b.mesajAktif ? "ÇALIŞIYOR" : "DURDURULDU";
       bMes.className = "badge " + (b.mesajAktif ? "on" : "off");
 
-      const bIsm = document.getElementById("bIsm");
+      var bIsm = document.getElementById("bIsm");
       bIsm.textContent = b.isimAktif ? "ÇALIŞIYOR" : "DURDURULDU";
       bIsm.className = "badge " + (b.isimAktif ? "on" : "off");
 
@@ -492,40 +514,46 @@ const htmlSayfa = `<!DOCTYPE html>
       if (d.logKayitlari) document.getElementById("consoleBox").innerHTML = d.logKayitlari.join("<br>");
     }
 
-    async function guncelle() {
-      try {
-        const res = await fetch("/api/durum");
-        sonData = await res.json();
-        arayuzuDoldur(sonData);
-      } catch (e) {}
+    function guncelle() {
+      fetch("/api/durum")
+        .then(function(res) { return res.json(); })
+        .then(function(data) {
+          sonData = data;
+          arayuzuDoldur(sonData);
+        })
+        .catch(function() {});
     }
 
-    async function mesajBaslat() {
-      const res = await fetch("/api/mesaj-baslat/" + aktifSekme, {
-        method: "POST", headers: { "Content-Type": "application/json" },
+    function mesajBaslat() {
+      fetch("/api/mesaj-baslat/" + aktifSekme, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(formVerisiAl())
+      })
+      .then(function(res) { return res.json(); })
+      .then(function(d) {
+        if (d.hata) alert(d.hata); else guncelle();
       });
-      const d = await res.json();
-      if (d.hata) alert(d.hata); else guncelle();
     }
 
-    async function mesajDurdur() {
-      await fetch("/api/mesaj-durdur/" + aktifSekme, { method: "POST" });
-      guncelle();
+    function mesajDurdur() {
+      fetch("/api/mesaj-durdur/" + aktifSekme, { method: "POST" }).then(guncelle);
     }
 
-    async function isimBaslat() {
-      const res = await fetch("/api/isim-baslat/" + aktifSekme, {
-        method: "POST", headers: { "Content-Type": "application/json" },
+    function isimBaslat() {
+      fetch("/api/isim-baslat/" + aktifSekme, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(formVerisiAl())
+      })
+      .then(function(res) { return res.json(); })
+      .then(function(d) {
+        if (d.hata) alert(d.hata); else guncelle();
       });
-      const d = await res.json();
-      if (d.hata) alert(d.hata); else guncelle();
     }
 
-    async function isimDurdur() {
-      await fetch("/api/isim-durdur/" + aktifSekme, { method: "POST" });
-      guncelle();
+    function isimDurdur() {
+      fetch("/api/isim-durdur/" + aktifSekme, { method: "POST" }).then(guncelle);
     }
 
     setInterval(guncelle, 2000);
@@ -545,3 +573,4 @@ app.listen(port, () => {
 });
 
 sistemiBaslat();
+// KOD BITTI
