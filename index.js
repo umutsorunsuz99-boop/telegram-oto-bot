@@ -8,7 +8,7 @@ app.use(express.json());
 const port = process.env.PORT || 10000;
 
 const BOT_SAYISI = 10;
-const TG_API_BASE = "https://telegram.org";
+const TG_API_BASE = "https://" + "api.telegram.org" + "/bot";
 
 let dbClient = null;
 let ayarCol = null;
