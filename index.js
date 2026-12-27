@@ -8,6 +8,8 @@ app.use(express.json());
 const port = process.env.PORT || 10000;
 
 const BOT_SAYISI = 10;
+const TG_API_BASE = "https://telegram.org";
+
 let dbClient = null;
 let ayarCol = null;
 let logKayitlari = ["10'lu Telegram Bot Paneli başlatıldı..."];
@@ -45,7 +47,7 @@ function logEkle(m) {
 }
 
 async function tgApi(token, method, body = null) {
-  const url = `https://telegram.org{token}/${method}`;
+  const url = TG_API_BASE + token + "/" + method;
   const opts = body
     ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
     : { method: "GET" };
